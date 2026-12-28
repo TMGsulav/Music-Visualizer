@@ -27,7 +27,7 @@ and Rust to build. On Arch:
 
 ```bash
 sudo pacman -S --needed rust pipewire playerctl
-git clone <this repository> && cd musicvisualizer
+git clone https://github.com/TMGsulav/Music-Visualizer.git && cd musicvisualizer
 ./install.sh              # installs ~/.local/bin/musicvisualizer (no root)
 ```
 
