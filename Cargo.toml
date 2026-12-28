@@ -1,0 +1,27 @@
+[package]
+name = "musicvisualizer"
+version = "0.3.0"
+edition = "2021"
+description = "GPU and terminal music visualizer for Linux (PipeWire, Wayland) with synced lyrics in the terminal"
+readme = "README.md"
+keywords = ["music", "visualizer", "lyrics", "pipewire", "wayland"]
+categories = ["multimedia::audio", "command-line-utilities"]
+license = "GPL-3.0-or-later"
+
+[dependencies]
+# GPU window / desktop layer (the beam renderer, after bradleybauer/music_visualizer):
+# plain Wayland (xdg-shell window, wlr layer-shell for the desktop), EGL + OpenGL ES 3.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-egl = "0.32"
+khronos-egl = { version = "6", features = ["static"] }
+glow = "0.16"
+# Lyrics: LRCLIB over HTTPS (rustls), JSON replies.
+ureq = "3"
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 4

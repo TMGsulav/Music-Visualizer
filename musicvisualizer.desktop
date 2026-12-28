@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Music Visualizer
+Comment=GPU music visualizer for what is playing
+Exec=musicvisualizer window
+Icon=multimedia-audio-player
+Terminal=false
+Categories=AudioVideo;Audio;
