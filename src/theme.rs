@@ -82,16 +82,40 @@ impl Palette {
     }
 }
 
+impl Palette {
+    /// The palette coloured after a cover: `tint` becomes the main colour, a deep shade
+    /// of it the accent (text colours stay).
+    pub fn tinted(self, tint: Rgb) -> Self {
+        Self {
+            primary: tint,
+            accent: lerp(Rgb(0, 0, 0), tint, 0.5),
+            ..self
+        }
+    }
+
+    /// Move `t` (0..1) of the way towards `to`: colours glide when the song changes.
+    pub fn towards(self, to: Self, t: f32) -> Self {
+        let step = |a: Rgb, b: Rgb| {
+            let c = lerp(a, b, t);
+            // Always make progress, so the glide ends exactly on `to`.
+            let near = |x: u8, y: u8| if x.abs_diff(y) <= 2 { y } else { x };
+            Rgb(near(c.0, b.0), near(c.1, b.1), near(c.2, b.2))
+        };
+        Self {
+            primary: step(self.primary, to.primary),
+            foreground: step(self.foreground, to.foreground),
+            accent: step(self.accent, to.accent),
+            background: step(self.background, to.background),
+        }
+    }
+}
+
 /// Default palette: `$XDG_CONFIG_HOME/musicvisualizer/palette` if it exists, else
 /// pywal's `~/.cache/wal/colors.json` if that exists, else the palette path (watched,
 /// so creating it later recolours a running visualizer).
 pub fn default_palette_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".config")))?;
-    let own = config.join("musicvisualizer/palette");
+    let own = crate::sys::config_home()?.join("musicvisualizer/palette");
     if own.is_file() {
         return Some(own);
     }

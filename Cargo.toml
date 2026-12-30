@@ -1,14 +1,23 @@
 [package]
 name = "musicvisualizer"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
-description = "GPU and terminal music visualizer for Linux (PipeWire, Wayland) with synced lyrics in the terminal"
+authors = ["Sulav Tamang"]
+description = "Terminal music visualizer with synced lyrics and album covers, for Linux and Windows"
+repository = "https://github.com/TMGsulav/Music-Visualizer"
 readme = "README.md"
 keywords = ["music", "visualizer", "lyrics", "pipewire", "wayland"]
 categories = ["multimedia::audio", "command-line-utilities"]
 license = "GPL-3.0-or-later"
 
 [dependencies]
+# Lyrics: LRCLIB over HTTPS (rustls), JSON replies.
+ureq = "3"
+serde_json = "1"
+# Album covers: decode, crop and scale (pure Rust decoders).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # GPU window / desktop layer (the beam renderer, after bradleybauer/music_visualizer):
 # plain Wayland (xdg-shell window, wlr layer-shell for the desktop), EGL + OpenGL ES 3.
 wayland-client = "0.31"
@@ -17,9 +26,25 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-egl = "0.32"
 khronos-egl = { version = "6", features = ["static"] }
 glow = "0.16"
-# Lyrics: LRCLIB over HTTPS (rustls), JSON replies.
-ureq = "3"
-serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+# Terminal size in cells and pixels (TIOCGWINSZ), for a square cover.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Loopback recording of what the speakers play (WASAPI).
+cpal = "0.15"
+# Keys and size of the Windows console.
+crossterm = "0.28"
+# The system media session (what is playing, the cover) and the console mode.
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
 
 [profile.release]
 strip = true

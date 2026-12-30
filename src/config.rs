@@ -11,7 +11,7 @@ use crate::render::Mode;
 /// Default configuration written for new users.
 pub const DEFAULT_CONFIG: &str = "\
 # musicvisualizer configuration
-# spectrum_bars | spectrum_mirror | waveform | circular_spectrum | minimal_pulse
+# spectrum_bars | spectrum_mirror | waveform | retro | star | spectrogram | ring | ripples | peaks | terrain
 mode = spectrum_bars
 fft_size = 2048
 sample_rate = 48000
@@ -30,7 +30,7 @@ monstercat = 1.5
 # automatic sensitivity; sensitivity multiplies the gain
 autosens = true
 sensitivity = 1.0
-# level range of minimal_pulse, in dBFS
+# loudness range (the music level), in dBFS
 min_db = -60.0
 max_db = -12.0
 # auto | pipewire | pulse

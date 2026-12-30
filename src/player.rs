@@ -1,9 +1,11 @@
 //! What is playing: artist, title, position, from any MPRIS player (Spotify, browsers,
-//! mpv, ...) through `playerctl`.
+//! mpv, ...) through `playerctl`; on Windows from the system media session (the media
+//! overlay that Spotify, browsers and most players report to).
 //!
-//! A background thread asks `playerctl` a few times a second; between answers the
-//! position is extrapolated from the clock, so lyrics move smoothly.
+//! A background thread asks a few times a second; between answers the position is
+//! extrapolated from the clock, so lyrics move smoothly.
 
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +45,8 @@ pub struct NowPlaying {
     pub position_ms: u64,
     /// `xesam:url` (a `file://` URL for local files).
     pub url: String,
+    /// `mpris:artUrl`: the cover (`https://` or `file://`; may be empty).
+    pub art_url: String,
     /// When `position_ms` was read.
     pub read_at: Instant,
 }
@@ -77,6 +81,7 @@ pub fn format_arg() -> String {
         "{{mpris:length}}",
         "{{position}}",
         "{{xesam:url}}",
+        "{{mpris:artUrl}}",
     ]
     .join(&SEP.to_string())
 }
@@ -111,6 +116,7 @@ pub fn parse(text: &str, now: Instant) -> Option<NowPlaying> {
             length_ms: us(f[5]),
             position_ms: us(f[6]),
             url: f[7].trim().to_string(),
+            art_url: f.get(8).map_or(String::new(), |v| v.trim().to_string()),
             read_at: now,
         };
         if np.title.is_empty() {
@@ -131,6 +137,206 @@ pub fn parse(text: &str, now: Instant) -> Option<NowPlaying> {
     best
 }
 
+/// Asks the system what is playing.
+pub struct Reader {
+    #[cfg(windows)]
+    smtc: smtc::Reader,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Reader {
+    /// A reader (on Windows it keeps the media session manager between reads).
+    pub fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            smtc: smtc::Reader::new(),
+        }
+    }
+
+    /// What is playing right now, if anything.
+    pub fn read(&mut self) -> Option<NowPlaying> {
+        #[cfg(windows)]
+        {
+            self.smtc.read()
+        }
+        #[cfg(not(windows))]
+        {
+            let out = Command::new("playerctl")
+                .args(["--all-players", "metadata", "--format", &format_arg()])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?; // playerctl not installed
+            parse(&String::from_utf8_lossy(&out.stdout), Instant::now())
+        }
+    }
+}
+
+#[cfg(windows)]
+mod smtc {
+    //! The Windows media session (`GlobalSystemMediaTransportControlsSessionManager`).
+
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use windows::core::Interface;
+    use windows::Foundation::IAsyncOperation;
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession as Session,
+        GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback,
+    };
+    use windows::Storage::Streams::DataReader;
+
+    use super::{NowPlaying, Status};
+
+    /// 100 ns ticks between 1601-01-01 (Windows) and 1970-01-01 (Unix).
+    const EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    /// Largest cover read from a session.
+    const MAX_COVER: u64 = 12 * 1024 * 1024;
+
+    pub struct Reader {
+        manager: Option<Manager>,
+        cover_for: String,
+        cover_url: String,
+        cover_tries: u32,
+    }
+
+    impl Reader {
+        pub fn new() -> Self {
+            Self {
+                manager: None,
+                cover_for: String::new(),
+                cover_url: String::new(),
+                cover_tries: 0,
+            }
+        }
+
+        pub fn read(&mut self) -> Option<NowPlaying> {
+            if self.manager.is_none() {
+                self.manager = Manager::RequestAsync().ok()?.get().ok();
+            }
+            let manager = self.manager.as_ref()?;
+            // Prefer a session that is playing, else the one Windows calls current.
+            let sessions = manager.GetSessions().ok()?;
+            let mut chosen: Option<Session> = None;
+            for i in 0..sessions.Size().unwrap_or(0) {
+                let Ok(s) = sessions.GetAt(i) else { continue };
+                if status(&s) == Status::Playing {
+                    chosen = Some(s);
+                    break;
+                }
+            }
+            let session = match chosen {
+                Some(s) => s,
+                None => manager.GetCurrentSession().ok()?,
+            };
+            let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+            let text = |r: windows::core::Result<windows::core::HSTRING>| {
+                r.map(|h| h.to_string().trim().to_string())
+                    .unwrap_or_default()
+            };
+            let title = text(props.Title());
+            if title.is_empty() {
+                return None;
+            }
+            let status = status(&session);
+            let (mut position_ms, mut length_ms) = (0u64, 0u64);
+            if let Ok(t) = session.GetTimelineProperties() {
+                let ms = |ticks: i64| (ticks.max(0) / 10_000) as u64;
+                let start = t.StartTime().map_or(0, |v| v.Duration);
+                length_ms = t.EndTime().map_or(0, |v| ms(v.Duration - start));
+                let mut pos = t.Position().map_or(0, |v| v.Duration - start);
+                // The position is only updated now and then: add the time since.
+                let updated = t.LastUpdatedTime().map_or(0, |v| v.UniversalTime);
+                if status == Status::Playing && updated > 0 {
+                    pos += (now_ticks() - updated).max(0);
+                }
+                position_ms = ms(pos);
+            }
+            let mut np = NowPlaying {
+                player: text(session.SourceAppUserModelId()),
+                status,
+                artist: text(props.Artist()),
+                title,
+                album: text(props.AlbumTitle()),
+                length_ms,
+                position_ms,
+                url: String::new(),
+                art_url: String::new(),
+                read_at: Instant::now(),
+            };
+            np.art_url = self.cover(&np, &props);
+            Some(np)
+        }
+
+        /// The cover as a cached file (`file://` URL), read once per song. Players often
+        /// send the picture a moment after the title, so a few reads are tried.
+        fn cover(
+            &mut self,
+            np: &NowPlaying,
+            props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+        ) -> String {
+            let key = np.key();
+            if key != self.cover_for {
+                self.cover_for = key.clone();
+                self.cover_url.clear();
+                self.cover_tries = 0;
+            }
+            if self.cover_url.is_empty() && self.cover_tries < 8 {
+                self.cover_tries += 1;
+                if let Some(bytes) = thumbnail(props) {
+                    if let Some(dir) = crate::sys::cache_dir().map(|d| d.join("art")) {
+                        let path = dir.join(format!("session-{}.img", crate::art::key(&key)));
+                        if std::fs::create_dir_all(&dir).is_ok()
+                            && std::fs::write(&path, bytes).is_ok()
+                        {
+                            self.cover_url = crate::sys::file_url(&path);
+                        }
+                    }
+                }
+            }
+            self.cover_url.clone()
+        }
+    }
+
+    fn status(s: &Session) -> Status {
+        match s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()) {
+            Ok(p) if p == Playback::Playing => Status::Playing,
+            Ok(p) if p == Playback::Paused => Status::Paused,
+            _ => Status::Stopped,
+        }
+    }
+
+    fn now_ticks() -> i64 {
+        let d = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        EPOCH_TICKS + (d.as_nanos() / 100) as i64
+    }
+
+    fn thumbnail(
+        props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+    ) -> Option<Vec<u8>> {
+        let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+        let size = stream.Size().ok()?;
+        if size == 0 || size > MAX_COVER {
+            return None;
+        }
+        let input = stream.GetInputStreamAt(0).ok()?;
+        let reader = DataReader::CreateDataReader(&input).ok()?;
+        let load: IAsyncOperation<u32> = reader.LoadAsync(size as u32).ok()?.cast().ok()?;
+        let n = load.get().ok()?;
+        let mut buf = vec![0u8; n as usize];
+        reader.ReadBytes(&mut buf).ok()?;
+        Some(buf)
+    }
+}
+
 /// Follows the active player on a background thread.
 pub struct PlayerWatch {
     state: Arc<Mutex<Option<NowPlaying>>>,
@@ -143,20 +349,12 @@ impl PlayerWatch {
         let state = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, st) = (state.clone(), stop.clone());
-        let fmt = format_arg();
         let _ = thread::Builder::new()
             .name("mv-player".into())
             .spawn(move || {
+                let mut reader = Reader::new();
                 while !st.load(Ordering::Relaxed) {
-                    let out = Command::new("playerctl")
-                        .args(["--all-players", "metadata", "--format", &fmt])
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null())
-                        .output();
-                    let now = match out {
-                        Ok(o) => parse(&String::from_utf8_lossy(&o.stdout), Instant::now()),
-                        Err(_) => None, // playerctl not installed
-                    };
+                    let now = reader.read();
                     if let Ok(mut g) = s.lock() {
                         *g = now;
                     }
@@ -182,7 +380,7 @@ impl Drop for PlayerWatch {
 mod tests {
     use super::*;
 
-    fn line(fields: [&str; 8]) -> String {
+    fn line<const N: usize>(fields: [&str; N]) -> String {
         fields.join(&SEP.to_string())
     }
 
@@ -199,6 +397,7 @@ mod tests {
                 "320000000",
                 "61500000",
                 "https://x",
+                "https://i.scdn.co/image/ab",
             ]),
         ]
         .join("\n");
@@ -208,6 +407,7 @@ mod tests {
         assert_eq!(np.length_ms, 320_000);
         assert_eq!(np.position_ms, 61_500);
         assert_eq!(np.key(), "Daft Punk\nOne More Time\nDiscovery");
+        assert_eq!(np.art_url, "https://i.scdn.co/image/ab");
     }
 
     #[test]
@@ -215,6 +415,10 @@ mod tests {
         let text = line(["brave", "Paused", "", "Some Video", "", "", "", ""]);
         let np = parse(&text, Instant::now()).unwrap();
         assert_eq!(np.length_ms, 0);
+        assert!(
+            np.art_url.is_empty(),
+            "older playerctl output without the art field"
+        );
         assert_eq!(np.position_now(), 0);
         assert!(parse("garbage\n", Instant::now()).is_none());
         assert!(parse(

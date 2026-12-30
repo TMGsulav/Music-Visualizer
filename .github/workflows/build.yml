@@ -1,0 +1,98 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows .exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+      - name: Tests
+        run: cargo test --release --locked
+      - name: Clippy
+        run: cargo clippy --release --all-targets --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Smoke test
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = ".\target\release\musicvisualizer.exe"
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { throw "version failed" }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help failed" }
+          # The media session: nothing plays on the runner, so this must say so (not crash).
+          $out = (cmd /c "$exe lyrics --dump 2>&1" | Out-String)
+          Write-Output $out
+          if ($out -notmatch "nothing is playing|# ") { throw "media session check failed" }
+          # The live app with loopback capture, for 60 frames (no audio device on the runner
+          # is fine: it keeps retrying and must still draw and exit cleanly).
+          $env:COLUMNS = "100"; $env:LINES = "30"
+          & $exe --frames 60 --mode star > frames.txt
+          if ($LASTEXITCODE -ne 0) { throw "app run failed" }
+          Write-Output ("drew {0} bytes" -f (Get-Item frames.txt).Length)
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: musicvisualizer-windows-x64
+          path: target/release/musicvisualizer.exe
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries (Wayland, EGL)
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libegl-dev
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: musicvisualizer-linux-x64
+          path: target/release/musicvisualizer
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Name the files
+        run: |
+          mv dist/musicvisualizer-windows-x64/musicvisualizer.exe dist/musicvisualizer-windows-x64.exe
+          mv dist/musicvisualizer-linux-x64/musicvisualizer dist/musicvisualizer-linux-x64
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/musicvisualizer-windows-x64.exe
+            dist/musicvisualizer-linux-x64

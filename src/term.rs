@@ -170,7 +170,7 @@ impl Braille {
 }
 
 /// Three-stop gradient: deep accent at the bottom, crimson in the middle, silver tips.
-fn gradient(p: &Palette, t: f32) -> Rgb {
+pub(crate) fn gradient(p: &Palette, t: f32) -> Rgb {
     let t = t.clamp(0.0, 1.0);
     if t < 0.55 {
         lerp(p.accent, p.primary, t / 0.55)
@@ -189,8 +189,8 @@ fn draw(frame: &RenderFrame, width: usize, rows: usize, palette: &Palette) -> Ca
         Mode::SpectrumBars => draw_bars(&mut canvas, &frame.values, &frame.caps, palette),
         Mode::SpectrumMirror => draw_mirror(&mut canvas, &frame.values, &frame.caps, palette),
         Mode::Waveform => draw_wave(&mut canvas, &frame.values, palette),
-        Mode::CircularSpectrum => draw_circle(&mut canvas, &frame.values, palette),
-        Mode::MinimalPulse => draw_pulse(&mut canvas, frame.level, palette),
+        // The scene modes are drawn by `crate::scenes::Scene`.
+        _ => {}
     }
     canvas
 }
@@ -378,84 +378,12 @@ fn draw_wave(c: &mut Canvas, values: &[f32], p: &Palette) {
     b.blit(c);
 }
 
-/// Geometry for radial modes; terminal cells are about twice as tall as wide,
-/// so horizontal distances are halved.
-struct Radial {
-    cx: f32,
-    cy: f32,
-    rmax: f32,
-}
-
-impl Radial {
-    fn new(c: &Canvas) -> Self {
-        let cx = (c.w as f32 - 1.0) / 2.0;
-        let cy = (c.h as f32 - 1.0) / 2.0;
-        let rmax = (c.w as f32 / 4.0).min(c.h as f32 / 2.0).max(1.0) - 0.5;
-        Self { cx, cy, rmax }
-    }
-
-    /// Distance and normalized angle (0 at the top, clockwise) of a cell.
-    fn polar(&self, x: usize, y: usize) -> (f32, f32) {
-        let dx = (x as f32 - self.cx) / 2.0;
-        let dy = y as f32 - self.cy;
-        let angle = dx.atan2(-dy) / std::f32::consts::TAU;
-        ((dx * dx + dy * dy).sqrt(), angle.rem_euclid(1.0))
-    }
-}
-
-fn draw_circle(c: &mut Canvas, values: &[f32], p: &Palette) {
-    let g = Radial::new(c);
-    let r0 = g.rmax * 0.45;
-    let n = values.len().max(1);
-    for y in 0..c.h {
-        for x in 0..c.w {
-            let (dist, a) = g.polar(x, y);
-            // Mirror left/right so bass sits at the top and the shape is symmetric.
-            let t = if a <= 0.5 { a * 2.0 } else { (1.0 - a) * 2.0 };
-            let pos = t * (n - 1) as f32;
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(n - 1);
-            let f = pos - lo as f32;
-            let v = values.get(lo).copied().unwrap_or(0.0) * (1.0 - f)
-                + values.get(hi).copied().unwrap_or(0.0) * f;
-            let limit = r0 + v.clamp(0.0, 1.0) * (g.rmax - r0);
-            if dist >= r0 && dist <= limit {
-                let k = (dist - r0) / (g.rmax - r0).max(0.1);
-                c.set(x, y, '█', gradient(p, k));
-            } else if (dist - r0).abs() < 0.5 {
-                c.set(x, y, '·', p.accent);
-            }
-        }
-    }
-}
-
-fn draw_pulse(c: &mut Canvas, level: f32, p: &Palette) {
-    let g = Radial::new(c);
-    let level = level.clamp(0.0, 1.0);
-    let radius = g.rmax * (0.2 + 0.8 * level);
-    for y in 0..c.h {
-        for x in 0..c.w {
-            let (dist, _) = g.polar(x, y);
-            if dist <= radius {
-                c.set(x, y, '█', lerp(p.accent, p.primary, level));
-            } else if (dist - g.rmax).abs() < 0.5 {
-                c.set(x, y, '·', p.foreground);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn frame(mode: Mode, values: Vec<f32>, level: f32) -> RenderFrame {
-        RenderFrame {
-            mode,
-            values,
-            caps: Vec::new(),
-            level,
-        }
+        RenderFrame::simple(mode, values, level)
     }
 
     fn visible(s: &str) -> String {
@@ -506,12 +434,8 @@ mod tests {
 
     #[test]
     fn caps_float_above_bars() {
-        let f = RenderFrame {
-            mode: Mode::SpectrumBars,
-            values: vec![0.25],
-            caps: vec![0.75],
-            level: 0.0,
-        };
+        let mut f = RenderFrame::simple(Mode::SpectrumBars, vec![0.25], 0.0);
+        f.caps = vec![0.75];
         let text = visible(&render(&f, 1, 9, &Palette::default(), ""));
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(lines.len(), 9, "no status line: every row is used");
@@ -522,13 +446,7 @@ mod tests {
     #[test]
     fn every_mode_renders_exact_grid() {
         let p = Palette::default();
-        for mode in [
-            Mode::SpectrumBars,
-            Mode::SpectrumMirror,
-            Mode::Waveform,
-            Mode::CircularSpectrum,
-            Mode::MinimalPulse,
-        ] {
+        for mode in [Mode::SpectrumBars, Mode::SpectrumMirror, Mode::Waveform] {
             let out = render(
                 &frame(mode, vec![0.2, 0.9, 0.5, 0.7], 0.6),
                 40,
@@ -567,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn silent_waveform_is_flat_and_pulse_grows() {
+    fn silent_waveform_is_flat() {
         let p = Palette::default();
         let flat = visible(&render(
             &frame(Mode::Waveform, vec![0.5; 8], 0.0),
@@ -580,19 +498,6 @@ mod tests {
         let braille = |l: &str| l.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
         let rows: Vec<usize> = (0..lines.len()).filter(|i| braille(lines[*i])).collect();
         assert_eq!(rows.len(), 1, "flat line expected on one row: {rows:?}");
-
-        let count = |level| {
-            visible(&render(
-                &frame(Mode::MinimalPulse, vec![], level),
-                40,
-                20,
-                &p,
-                "",
-            ))
-            .matches('█')
-            .count()
-        };
-        assert!(count(0.9) > count(0.1));
     }
 
     #[test]

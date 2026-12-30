@@ -10,13 +10,16 @@
 //! If the capture tool exits (device change, server restart) it is restarted
 //! after a short delay; with `auto`, a backend that produced no audio is
 //! skipped in favour of the next one.
+//!
+//! On Windows, [`Capture::system`] records what the speakers play (WASAPI loopback,
+//! through `cpal`) instead.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -228,6 +231,8 @@ pub struct Capture {
     /// Supervised child processes always end once killed, so the thread can
     /// be joined; reader threads (stdin) may block and are detached instead.
     supervised: bool,
+    /// Sample rate of the device when the capture picks it (0: the requested rate).
+    rate: Arc<AtomicU32>,
 }
 
 impl Capture {
@@ -255,6 +260,7 @@ impl Capture {
             status,
             handle: Some(handle),
             supervised: true,
+            rate: Arc::new(AtomicU32::new(0)),
         })
     }
 
@@ -282,7 +288,13 @@ impl Capture {
             status,
             handle: Some(handle),
             supervised: false,
+            rate: Arc::new(AtomicU32::new(0)),
         })
+    }
+
+    /// The device's sample rate, when the capture uses the device's own rate.
+    pub fn rate(&self) -> Option<u32> {
+        Some(self.rate.load(Ordering::Acquire)).filter(|r| *r > 0)
     }
 
     /// Human-readable capture status.
@@ -314,6 +326,142 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(windows)]
+impl Capture {
+    /// Record what Windows plays (the default output device, WASAPI loopback). Follows
+    /// device changes: when the stream fails it is opened again on the new default.
+    pub fn system(buffer: Arc<SampleBuffer>) -> Result<Self, VisualizerError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new("starting capture".to_string()));
+        // The device's own rate, known before the first frame (the bands need it).
+        let first = {
+            use cpal::traits::{DeviceTrait, HostTrait};
+            cpal::default_host()
+                .default_output_device()
+                .and_then(|d| d.default_output_config().ok())
+                .map_or(0, |c| c.sample_rate().0)
+        };
+        let rate = Arc::new(AtomicU32::new(first));
+        let handle = {
+            let (stop, status, rate) = (stop.clone(), status.clone(), rate.clone());
+            thread::Builder::new()
+                .name("mv-capture".into())
+                .spawn(move || loopback(&buffer, &stop, &status, &rate))
+                .map_err(|e| VisualizerError::Backend(format!("capture thread: {e}")))?
+        };
+        Ok(Self {
+            stop,
+            child: Arc::new(Mutex::new(None)),
+            status,
+            handle: Some(handle),
+            supervised: true,
+            rate,
+        })
+    }
+}
+
+/// Mono samples from interleaved frames of any channel count.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn downmix(data: &[f32], channels: usize) -> Vec<f32> {
+    let ch = channels.max(1);
+    data.chunks_exact(ch)
+        .map(|f| {
+            let s = f.iter().sum::<f32>() / ch as f32;
+            if s.is_finite() {
+                s
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn loopback(
+    buffer: &Arc<SampleBuffer>,
+    stop: &AtomicBool,
+    status: &Mutex<String>,
+    rate: &AtomicU32,
+) {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::SampleFormat;
+
+    while !stop.load(Ordering::Relaxed) {
+        let host = cpal::default_host();
+        let opened = (|| -> Result<(cpal::Stream, String), String> {
+            let device = host.default_output_device().ok_or("no output device")?;
+            let name = device.name().unwrap_or_else(|_| "speakers".into());
+            let supported = device.default_output_config().map_err(|e| e.to_string())?;
+            let format = supported.sample_format();
+            let config: cpal::StreamConfig = supported.into();
+            let channels = usize::from(config.channels);
+            rate.store(config.sample_rate.0, Ordering::Release);
+            let failed = Arc::new(AtomicBool::new(false));
+            let on_err = {
+                let failed = failed.clone();
+                move |_e: cpal::StreamError| failed.store(true, Ordering::Relaxed)
+            };
+            // An input stream on an output device is a loopback recording in cpal's
+            // WASAPI host.
+            let stream = match format {
+                SampleFormat::F32 => {
+                    let b = buffer.clone();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                            b.push(&downmix(data, channels));
+                        },
+                        on_err,
+                        None,
+                    )
+                }
+                SampleFormat::I16 => {
+                    let b = buffer.clone();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                            let f: Vec<f32> =
+                                data.iter().map(|s| f32::from(*s) / 32768.0).collect();
+                            b.push(&downmix(&f, channels));
+                        },
+                        on_err,
+                        None,
+                    )
+                }
+                other => return Err(format!("unsupported sample format {other:?}")),
+            }
+            .map_err(|e| e.to_string())?;
+            stream.play().map_err(|e| e.to_string())?;
+            *lock(status) = format!("capturing {name} (loopback)");
+            // Watch for errors and device changes while the stream runs.
+            let start_name = name.clone();
+            while !stop.load(Ordering::Relaxed) && !failed.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+                let now = host.default_output_device().and_then(|d| d.name().ok());
+                if now.is_some_and(|n| n != start_name) {
+                    break;
+                }
+            }
+            Ok((stream, name))
+        })();
+        match opened {
+            Ok((stream, name)) => {
+                drop(stream);
+                if !stop.load(Ordering::Relaxed) {
+                    *lock(status) = format!("{name} changed; reopening");
+                }
+            }
+            Err(e) => *lock(status) = format!("loopback: {e}; retrying"),
+        }
+        for _ in 0..10 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -460,6 +608,14 @@ mod tests {
         assert!(cmds[1].args.contains(&"--rate=48000".to_string()));
     }
 
+    #[test]
+    fn downmixes_any_channel_count() {
+        assert_eq!(downmix(&[1.0, 0.0, 0.5, 0.5, 9.0], 2), vec![0.5, 0.5]);
+        assert_eq!(downmix(&[0.3, 0.3, 0.3], 3), vec![0.3]);
+        assert_eq!(downmix(&[0.2, -0.2], 1), vec![0.2, -0.2]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn supervisor_falls_back_to_working_command() {
         let buffer = Arc::new(SampleBuffer::new(4096));

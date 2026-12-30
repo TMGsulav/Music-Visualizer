@@ -26,6 +26,9 @@ pub struct Analysis {
     pub caps: Vec<f32>,
     /// Signed waveform points in `[-1.0, 1.0]` (see [`waveform_points`]).
     pub waveform: Vec<f32>,
+    /// The same stretch of audio, averaged instead of peak-picked (see [`scope_points`]):
+    /// the true shape of the wave, for the scenes that plot it against itself.
+    pub scope: Vec<f32>,
     /// Peak absolute sample amplitude in the frame.
     pub peak: f32,
     /// Root-mean-square amplitude in the frame.
@@ -205,6 +208,7 @@ pub fn analyze(
         caps: smoother.caps().to_vec(),
         bands,
         waveform: waveform_points(samples),
+        scope: scope_points(samples),
         peak,
         rms,
     })
@@ -231,6 +235,20 @@ pub fn waveform_points(samples: &[f32]) -> Vec<f32> {
                 .fold(0.0_f32, |acc, s| if s.abs() > acc.abs() { s } else { acc })
                 .clamp(-1.0, 1.0)
         })
+        .collect()
+}
+
+/// The newest quarter of the frame reduced to at most [`WAVEFORM_POINTS`] points by
+/// averaging each chunk (a gentle low-pass). Unlike [`waveform_points`], quiet parts of
+/// the wave stay quiet, so a phase plot of it is round, not square.
+pub fn scope_points(samples: &[f32]) -> Vec<f32> {
+    let window = &samples[samples.len() - samples.len() / 4..];
+    let points = WAVEFORM_POINTS.min(window.len()).max(1);
+    let step = (window.len() / points).max(1);
+    window
+        .chunks(step)
+        .take(points)
+        .map(|c| (c.iter().sum::<f32>() / c.len() as f32).clamp(-1.0, 1.0))
         .collect()
 }
 

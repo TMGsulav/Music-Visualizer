@@ -356,41 +356,15 @@ pub fn find(np: &NowPlaying) -> Result<Option<Lyrics>, String> {
 
 /// `file:///music/a%20b.mp3` -> `/music/a b.lrc`, if that file exists.
 fn local_lrc(url: &str) -> Option<Lyrics> {
-    let path = url.strip_prefix("file://")?;
-    let path = PathBuf::from(percent_decode(path)).with_extension("lrc");
+    let path = crate::sys::file_url_path(url)?.with_extension("lrc");
     let text = fs::read_to_string(&path).ok()?;
     let mut l = parse_lrc(&text);
     l.source = "local file".into();
     (!l.is_empty()).then_some(l)
 }
 
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("musicvisualizer/lyrics"))
+    Some(crate::sys::cache_dir()?.join("lyrics"))
 }
 
 fn cache_file(artist: &str, title: &str) -> Option<PathBuf> {
@@ -473,7 +447,6 @@ fn lrclib(
     album: &str,
     length_ms: u64,
 ) -> Result<Option<Lyrics>, String> {
-    let secs = (length_ms / 1000).to_string();
     let mut req = agent()
         .get(format!("{API}/get"))
         .query("track_name", title)
@@ -481,8 +454,8 @@ fn lrclib(
     if !album.is_empty() {
         req = req.query("album_name", album);
     }
-    if length_ms > 0 {
-        req = req.query("duration", &secs);
+    if let Some(secs) = lrclib_duration(length_ms) {
+        req = req.query("duration", secs.to_string());
     }
     if !artist.is_empty() {
         if let Some(v) = get_json(req)? {
@@ -514,6 +487,13 @@ fn lrclib(
     Ok(best_match(&results, length_ms).and_then(from_record))
 }
 
+/// LRCLIB accepts a duration of 1..=3600 s (longer is HTTP 400); outside that
+/// range the lookup goes without one (hour-long mixes from YouTube, streams).
+fn lrclib_duration(length_ms: u64) -> Option<u64> {
+    let secs = (length_ms + 500) / 1000;
+    (1..=3600).contains(&secs).then_some(secs)
+}
+
 fn get_json(
     req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -522,7 +502,8 @@ fn get_json(
         .map_err(|e| format!("lyrics lookup failed: {e}"))?;
     match resp.status().as_u16() {
         200 => {}
-        404 => return Ok(None),
+        // 404: not found; 400: a field LRCLIB refuses (treated as not found, retried later).
+        404 | 400 => return Ok(None),
         code => return Err(format!("lyrics lookup failed: HTTP {code}")),
     }
     let body = resp
@@ -694,12 +675,23 @@ mod tests {
         write_cache(&path, None);
         assert_eq!(read_cache(&path), Some(None));
         fs::write(dir.join("my song.lrc"), "[00:03.00]hello\n").unwrap();
-        let url = format!("file://{}/my%20song.flac", dir.display());
+        let url = crate::sys::file_url(&dir.join("my%20song.flac"));
         assert_eq!(
             local_lrc(&url).unwrap().synced,
             vec![(3000, "hello".into())]
         );
-        assert_eq!(percent_decode("a%20b%zz%4"), "a b%zz%4");
+        assert_eq!(
+            crate::sys::file_url_path("file://a%20b%zz%4").unwrap(),
+            PathBuf::from("a b%zz%4")
+        );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lrclib_duration_range() {
+        assert_eq!(lrclib_duration(0), None);
+        assert_eq!(lrclib_duration(212_400), Some(212));
+        assert_eq!(lrclib_duration(3_600_000), Some(3600));
+        assert_eq!(lrclib_duration(5_737_000), None);
     }
 }

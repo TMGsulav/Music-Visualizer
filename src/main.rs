@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use musicvisualizer::app::{self, Options};
+#[cfg(target_os = "linux")]
 use musicvisualizer::beam::Layout;
 use musicvisualizer::config::{Config, DEFAULT_CONFIG};
 use musicvisualizer::dsp::{analyze, Smoother};
 use musicvisualizer::error::VisualizerError;
+#[cfg(target_os = "linux")]
 use musicvisualizer::gpu::{self, GpuOptions, Surface};
 use musicvisualizer::render::project;
 
@@ -29,14 +31,18 @@ commands:
   version    show version
 
 run options:
-  --mode <spectrum_bars|spectrum_mirror|waveform|circular_spectrum|minimal_pulse>
+  --mode <spectrum_bars|spectrum_mirror|waveform|retro|star|spectrogram|ring|ripples|peaks|terrain>
   --no-lyrics              visualizer only
+  --art <auto|kitty|blocks|off>   the cover: a real picture (kitty, Ghostty, WezTerm),
+                           half blocks (any true-colour terminal) or none; default auto
+  --text <big|normal>      lyrics and title size (big needs kitty 0.40+); default: big
+                           in kitty
   --capture <auto|pipewire|pulse>
   --theme <file>           palette (key=#rrggbb) or pywal colors.json; default:
                            ~/.config/musicvisualizer/palette, else ~/.cache/wal/colors.json
   --stdin                  read raw f32le stereo audio from stdin
   --frames <n>             exit after n ticks (testing)
-  --no-status              no status line
+  --no-status              no key hint line
 
 window / desktop options:
   --layout <beams|scope|mirror|ring>   (default: window beams, desktop scope; keys in the
@@ -44,7 +50,8 @@ window / desktop options:
   --height <px>            desktop strip height (default 280)
   --capture, --theme, --stdin, --frames   as for run
 
-keys (terminal): m next mode, l lyrics on/off, + / - lyrics earlier / later, 0 reset, q quit
+keys (terminal): m next mode, v bars on/off, l lyrics on/off, a cover on/off,
+  b big / normal text, + / - lyrics earlier / later, 0 reset, q quit
 
 Lyrics come from a .lrc file next to a local song, the cache
 (~/.cache/musicvisualizer/lyrics) or LRCLIB (lrclib.net; only artist, title, album and
@@ -61,10 +68,8 @@ fn load_config(explicit: Option<PathBuf>) -> Result<Config, VisualizerError> {
         return Config::load(&path);
     }
     let mut candidates = Vec::new();
-    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(x).join("musicvisualizer/config"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".config/musicvisualizer/config"));
+    if let Some(dir) = musicvisualizer::sys::config_home() {
+        candidates.push(dir.join("musicvisualizer/config"));
     }
     match candidates.iter().find(|p| Path::new(p).is_file()) {
         Some(path) => Config::load(path),
@@ -87,6 +92,8 @@ fn run(args: &[String]) -> Result<String, VisualizerError> {
     let (mut layout, mut height) = (None, 280u32);
     let (mut stdin, mut frames, mut show_status) = (false, None, true);
     let (mut lyrics, mut dump) = (true, false);
+    let mut art = musicvisualizer::art::Protocol::detect();
+    let mut big = app::text_sizing();
     let mut positional: Vec<String> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -107,6 +114,25 @@ fn run(args: &[String]) -> Result<String, VisualizerError> {
             "--no-status" => show_status = false,
             "--no-lyrics" => lyrics = false,
             "--dump" => dump = true,
+            "--art" => {
+                let v = need(&mut iter, arg)?;
+                art = musicvisualizer::art::Protocol::parse(&v).ok_or_else(|| {
+                    VisualizerError::Config(format!(
+                        "unknown --art: {v} (auto, kitty, blocks, off)"
+                    ))
+                })?
+            }
+            "--text" => {
+                big = match need(&mut iter, arg)?.as_str() {
+                    "big" => true,
+                    "normal" => false,
+                    v => {
+                        return Err(VisualizerError::Config(format!(
+                            "unknown --text: {v} (big, normal)"
+                        )))
+                    }
+                }
+            }
             "--frames" => {
                 frames =
                     Some(need(&mut iter, arg)?.parse::<u64>().map_err(|_| {
@@ -123,22 +149,9 @@ fn run(args: &[String]) -> Result<String, VisualizerError> {
     match positional.first().map(String::as_str) {
         Some("version") => Ok(format!("musicvisualizer {}", env!("CARGO_PKG_VERSION"))),
         Some("lyrics") if dump => {
-            let np = musicvisualizer::player::parse(
-                &std::process::Command::new("playerctl")
-                    .args([
-                        "--all-players",
-                        "metadata",
-                        "--format",
-                        &musicvisualizer::player::format_arg(),
-                    ])
-                    .output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .map_err(|e| {
-                        VisualizerError::Backend(format!("playerctl: {e} (install playerctl)"))
-                    })?,
-                std::time::Instant::now(),
-            )
-            .ok_or_else(|| VisualizerError::Backend("nothing is playing".into()))?;
+            let np = musicvisualizer::player::Reader::new()
+                .read()
+                .ok_or_else(|| VisualizerError::Backend("nothing is playing".into()))?;
             let (artist, title) = musicvisualizer::lyrics::clean(&np.artist, &np.title);
             let mut text = format!("# {artist} — {title}\n");
             match musicvisualizer::lyrics::find(&np).map_err(VisualizerError::Backend)? {
@@ -169,10 +182,30 @@ fn run(args: &[String]) -> Result<String, VisualizerError> {
             Ok(text.trim_end().into())
         }
         Some("lyrics") => {
-            app::run_lyrics(theme, frames)?;
+            app::run(Options {
+                config: Config::default(),
+                stdin: false,
+                frames,
+                theme,
+                show_status,
+                lyrics: true,
+                visualizer: false,
+                art,
+                big,
+            })?;
             Ok(String::new())
         }
         Some("config") => Ok(DEFAULT_CONFIG.trim_end().into()),
+        #[cfg(not(target_os = "linux"))]
+        Some("window" | "desktop") => {
+            let _ = (layout, height);
+            Err(VisualizerError::Backend(
+                "the GPU window and desktop layer need Linux (Wayland); run \
+                 `musicvisualizer` for the terminal visualizer"
+                    .into(),
+            ))
+        }
+        #[cfg(target_os = "linux")]
         Some(kind @ ("window" | "desktop")) => {
             let mut cfg = load_config(config_path)?;
             if let Some(c) = capture {
@@ -248,6 +281,9 @@ fn run(args: &[String]) -> Result<String, VisualizerError> {
                 theme,
                 show_status,
                 lyrics,
+                visualizer: true,
+                art,
+                big,
             })?;
             Ok(String::new())
         }
