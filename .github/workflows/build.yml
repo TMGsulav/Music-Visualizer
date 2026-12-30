@@ -89,10 +89,12 @@ jobs:
           path: dist
       - name: Name the files
         run: |
-          mv dist/musicvisualizer-windows-x64/musicvisualizer.exe dist/musicvisualizer-windows-x64.exe
-          mv dist/musicvisualizer-linux-x64/musicvisualizer dist/musicvisualizer-linux-x64
+          mkdir out
+          cp dist/musicvisualizer-windows-x64/musicvisualizer.exe out/musicvisualizer-windows-x64.exe
+          cp dist/musicvisualizer-linux-x64/musicvisualizer out/musicvisualizer-linux-x64
+          ls -l out
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/musicvisualizer-windows-x64.exe
-            dist/musicvisualizer-linux-x64
+            out/musicvisualizer-windows-x64.exe
+            out/musicvisualizer-linux-x64
